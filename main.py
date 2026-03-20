@@ -2,6 +2,7 @@
 """
 QuickAnswer - Responde preguntas de opción múltiple en pantalla con Ctrl+X+X
 Usa Groq (gratis en console.groq.com — 14,400 req/día)
+Compatible con Linux, macOS y Windows
 """
 
 import os
@@ -9,10 +10,25 @@ import sys
 import time
 import base64
 import threading
+import platform
 import subprocess
 from io import BytesIO
 
-os.environ.setdefault("PYNPUT_BACKEND", "xorg")
+PLATFORM = platform.system()  # 'Linux', 'Darwin', 'Windows'
+
+# Cargar .env si existe (sin dependencias externas)
+_env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+if os.path.exists(_env_path):
+    with open(_env_path) as _f:
+        for _line in _f:
+            _line = _line.strip()
+            if _line and not _line.startswith("#") and "=" in _line:
+                _k, _v = _line.split("=", 1)
+                os.environ.setdefault(_k.strip(), _v.strip())
+
+# Solo necesario en Linux con X11
+if PLATFORM == "Linux":
+    os.environ.setdefault("PYNPUT_BACKEND", "xorg")
 
 import mss
 from PIL import Image
@@ -20,10 +36,10 @@ from groq import Groq
 from pynput import keyboard
 
 
-# ─── aqui va tu api key la tienes que crear en groq ───────────────────────────────────────────────────────────
+# ─── aqui va tu api key la tienes que crear en groq ───────────────────────────
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-MODEL = "meta-llama/llama-4-maverick-17b-128e-instruct"  # más capaz, visión, gratis en Groq
+MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"  # visión, gratis en Groq
 
 PROMPT = """Mira la captura de pantalla. Encuentra la pregunta de opción múltiple visible en pantalla.
 
@@ -34,6 +50,96 @@ RAZÓN: [explicación breve en una línea]
 
 Si hay varias preguntas, responde la más prominente/reciente.
 Si no hay pregunta de opción múltiple visible, responde: NO_PREGUNTA"""
+
+
+# ─── Popups cross-platform ────────────────────────────────────────────────────
+# macOS: osascript (notificaciones nativas, sin restricción de hilo)
+# Windows/Linux: tkinter en hilo secundario
+
+def _notify_macos(title: str, message: str):
+    """Notificación nativa macOS via osascript. No bloqueante, sin restricción de hilo."""
+    safe = message.replace('"', "'")
+    safe_title = title.replace('"', "'")
+    subprocess.Popen(
+        ["osascript", "-e", f'display notification "{safe}" with title "{safe_title}"'],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _popup_tkinter(title: str, message: str, timeout: int):
+    """Popup tkinter en hilo. Solo para Windows/Linux."""
+    import tkinter as tk
+
+    should_close = threading.Event()
+
+    def _run():
+        root = tk.Tk()
+        root.title(title)
+        root.attributes("-topmost", True)
+        root.resizable(False, False)
+        root.configure(bg="#1e1e2e")
+        root.geometry("520x210")
+
+        frame = tk.Frame(root, bg="#1e1e2e", padx=18, pady=14)
+        frame.pack(expand=True, fill="both")
+
+        tk.Label(
+            frame,
+            text=message,
+            wraplength=484,
+            justify="left",
+            bg="#1e1e2e",
+            fg="#cdd6f4",
+            font=("Helvetica", 11),
+        ).pack(expand=True, fill="both")
+
+        tk.Button(
+            frame,
+            text="OK",
+            command=root.destroy,
+            bg="#89b4fa",
+            fg="#1e1e2e",
+            relief="flat",
+            padx=22,
+            pady=5,
+        ).pack(pady=(10, 0))
+
+        def _check():
+            if should_close.is_set():
+                root.destroy()
+            else:
+                root.after(100, _check)
+
+        root.after(timeout * 1000, root.destroy)
+        root.after(100, _check)
+        root.mainloop()
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    return should_close  # llamar .set() para cerrar
+
+
+def show_thinking():
+    if PLATFORM == "Darwin":
+        _notify_macos("QuickAnswer", "⏳ Analizando pantalla...")
+        return None  # las notificaciones macOS se descartan solas
+    else:
+        return _popup_tkinter("QuickAnswer", "⏳ Analizando pantalla...", timeout=30)
+
+
+def show_popup(text: str):
+    if "NO_PREGUNTA" in text:
+        title = "QuickAnswer"
+        msg = "No se detectó pregunta de opción múltiple en pantalla."
+    else:
+        title = "QuickAnswer — Respuesta"
+        msg = text
+
+    if PLATFORM == "Darwin":
+        _notify_macos(title, msg)
+    else:
+        _popup_tkinter(title, msg, timeout=15)
 
 
 # ─── Hotkey Detector ──────────────────────────────────────────────────────────
@@ -113,36 +219,11 @@ def ask_ai(image_b64: str) -> str:
     return content.strip()
 
 
-# ─── Popups ───────────────────────────────────────────────────────────────────
-
-def show_thinking():
-    return subprocess.Popen(
-        ["zenity", "--info", "--title", "QuickAnswer",
-         "--text", "⏳ Analizando pantalla...",
-         "--timeout", "30", "--width", "300", "--no-markup"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-
-
-def show_popup(text: str):
-    if "NO_PREGUNTA" in text:
-        title = "QuickAnswer"
-        msg = "No se detectó pregunta de opción múltiple en pantalla."
-    else:
-        title = "✓ QuickAnswer"
-        msg = text
-    subprocess.Popen(
-        ["zenity", "--info", "--title", title,
-         "--text", msg, "--timeout", "15", "--width", "500", "--no-markup"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-
-
 # ─── Main Flow ────────────────────────────────────────────────────────────────
 
 def on_hotkey_triggered():
     print("⚡ Hotkey detectado — capturando pantalla...")
-    thinking_proc = show_thinking()
+    thinking = show_thinking()
     try:
         image_b64 = take_screenshot()
         print("Consultando Groq...")
@@ -150,24 +231,30 @@ def on_hotkey_triggered():
         print(f"Respuesta:\n{answer}\n")
     except Exception as e:
         answer = f"Error: {e}"
-        print(f"{answer}")
+        print(answer)
     finally:
-        try:
-            thinking_proc.terminate()
-        except Exception:
-            pass
+        if thinking is not None:
+            thinking.set()
     show_popup(answer)
 
 
 def main():
     if not GROQ_API_KEY:
-        print(" Falta GROQ_API_KEY")
+        print("❌ Falta GROQ_API_KEY")
         print("   1. Ve a: https://console.groq.com/keys")
         print("   2. Crea una clave gratis")
-        print("   3. Ejecuta: export GROQ_API_KEY='gsk_...'")
+        if PLATFORM == "Windows":
+            print("   3. Ejecuta en CMD: set GROQ_API_KEY=gsk_...")
+            print("      O en PowerShell: $env:GROQ_API_KEY='gsk_...'")
+        else:
+            print("   3. Ejecuta: export GROQ_API_KEY='gsk_...'")
         sys.exit(1)
 
-    print(" QuickAnswer iniciado (Groq - llama-4-scout)")
+    if PLATFORM == "Darwin":
+        print("⚠️  macOS: asegúrate de dar permiso de Accesibilidad a Terminal (o a tu app de Python)")
+        print("   Ajustes del Sistema → Privacidad y Seguridad → Accesibilidad\n")
+
+    print("✅ QuickAnswer iniciado")
     print("   Hotkey: Ctrl + X + X")
     print("   Presiona Ctrl+C para salir\n")
 
@@ -179,7 +266,7 @@ def main():
         try:
             listener.join()
         except KeyboardInterrupt:
-            print("\n QuickAnswer detenido.")
+            print("\n🛑 QuickAnswer detenido.")
 
 
 if __name__ == "__main__":
